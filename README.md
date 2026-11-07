@@ -67,3 +67,21 @@ Location questions can be answered by finding the object's color only, unless bo
 python train_vqa.py --same-color-fraction 0.4
 python train_vqa.py --resume-from out_vqa/<run>/captioner_epoch_100.pt --same-color-fraction 0.4 --epochs 20
 ```
+
+## Text to image (step 1: deterministic decoder)
+
+`train_text_to_image.py` trains an `ImageDecoder` (`vlm_models.py`) which turns a caption such as
+"red circle top-left" into a 64 px image: text embedding -> MLP -> 4x4 feature map -> upsample + conv -> image.
+The caption is encoded by the frozen text encoder of a CLIP checkpoint (or a new `TextEncoder`, `--text-encoder scratch`).
+The loss is a pixel loss (`--loss mse` or `l1`) against a real image of the caption.
+
+Since one caption fits many images (size and position of the shape vary), a deterministic model can at best
+produce the pixel-wise mean (MSE) or median (L1) of all images of a caption: blurry instead of a real sample.
+After every epoch, `figures/generated_held_out_epoch_NNN.png` and `figures/generated_train_epoch_NNN.png` show each generated image next to that mean, median, and real samples.
+The CLIP checkpoint also judges the generated images: zero-shot classification gives color, shape and position accuracy.
+
+```
+python train_text_to_image.py                                 # frozen CLIP text encoder, MSE
+python train_text_to_image.py --loss l1                       # sharper (median instead of mean)
+python train_text_to_image.py --text-encoder scratch          # learn the text encoder from scratch
+```

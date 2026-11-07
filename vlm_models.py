@@ -322,3 +322,53 @@ class CaptionDecoder(nn.Module):
             if finished.all():
                 break
         return token_ids[:, prompt.size(1):]
+
+
+class ImageDecoder(nn.Module):
+    """Generates an image from an embedding (e.g. a text embedding): roughly the reverse of ImageEncoder.
+
+        embedding -> MLP -> feature map (base_channels, 4, 4)
+                  -> n x [upsample x2, conv 3x3, BatchNorm, LeakyReLU]   (4 -> 8 -> ... -> img_size)
+                  -> conv 3x3 to img_channels -> sigmoid
+
+    The sigmoid keeps the pixel values in [0, 1], the same range as transforms.ToTensor().
+    Upsampling followed by a conv is used instead of a transposed conv, which tends to produce checkerboard artifacts.
+    The model is deterministic: one embedding always gives the same image.
+    """
+
+    def __init__(self, input_dim, img_channels=3, img_size=64, base_channels=128, hidden_dim=256):
+        """
+        :param input_dim: dimension of the incoming embedding
+        :param img_channels: number of image channels (3 for color)
+        :param img_size: number of pixels on one side of the square output image; must be 4 * 2^n
+        :param base_channels: channels of the 4x4 feature map; halved after every upsampling (at least 16)
+        :param hidden_dim: width of the MLP hidden layer
+        """
+        super().__init__()
+        n_upsamplings = (img_size // 4).bit_length() - 1
+        if img_size < 4 or 4 * 2 ** n_upsamplings != img_size:
+            raise ValueError(f'img_size must be 4 * 2^n, got {img_size}')
+        self.base_channels = base_channels
+        self.fc = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.LeakyReLU(),
+            nn.Linear(hidden_dim, base_channels * 4 * 4),
+        )
+        blocks = []
+        channels = base_channels
+        for _ in range(n_upsamplings):
+            out_channels = max(channels // 2, 16)
+            blocks += [
+                nn.Upsample(scale_factor=2, mode='nearest'),
+                nn.Conv2d(channels, out_channels, 3, padding=1),
+                nn.BatchNorm2d(out_channels),
+                nn.LeakyReLU(),
+            ]
+            channels = out_channels
+        self.blocks = nn.Sequential(*blocks)
+        self.to_image = nn.Conv2d(channels, img_channels, 3, padding=1)
+
+    def forward(self, embeddings):
+        """Returns images of shape (B, img_channels, img_size, img_size) for embeddings of shape (B, input_dim)."""
+        x = self.fc(embeddings).view(-1, self.base_channels, 4, 4)
+        return torch.sigmoid(self.to_image(self.blocks(x)))
