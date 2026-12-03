@@ -1,7 +1,13 @@
+# Python and IDE-Stuff (PyCharm)
+__pycache__
+.idea
+
 
 # Output directories
 out_captioner
 out_clip
+out_diffusion_2d
 out_multi_captioner
+out_text_to_image
 out_vqa
 res_cl

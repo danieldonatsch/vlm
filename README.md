@@ -85,3 +85,19 @@ python train_text_to_image.py                                 # frozen CLIP text
 python train_text_to_image.py --loss l1                       # sharper (median instead of mean)
 python train_text_to_image.py --text-encoder scratch          # learn the text encoder from scratch
 ```
+
+## Diffusion in 2D (toy)
+
+`diffusion_2d_toy.py` is the smallest possible DDPM: the data are 2D points (`--data spiral | gaussians | moons`),
+the model is an MLP which predicts the added noise from the noisy point x_t and the step t (MSE loss).
+Sampling starts from pure noise and removes the predicted noise step by step, T = 200 steps. Runs on the CPU in about a minute.
+
+- `process.svg`: forward process (data -> noise) and sampling (noise -> data)
+- `trajectories.svg`: paths of single points during sampling
+- `x0_predictions.svg`: noisy points x_t and the model's guess of the clean point; at high noise it moves towards the mean of the data,
+  the same averaging as in the deterministic text-to-image decoder
+
+```
+python diffusion_2d_toy.py
+python diffusion_2d_toy.py --data gaussians --n-steps 50 --beta-start 2e-3 --beta-end 0.4
+```
