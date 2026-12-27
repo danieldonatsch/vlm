@@ -7,6 +7,8 @@ __pycache__
 out_captioner
 out_clip
 out_diffusion_2d
+out_diffusion_2d_compare
+out_diffusion_images
 out_multi_captioner
 out_text_to_image
 out_vqa

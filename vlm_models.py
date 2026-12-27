@@ -372,3 +372,152 @@ class ImageDecoder(nn.Module):
         """Returns images of shape (B, img_channels, img_size, img_size) for embeddings of shape (B, input_dim)."""
         x = self.fc(embeddings).view(-1, self.base_channels, 4, 4)
         return torch.sigmoid(self.to_image(self.blocks(x)))
+
+
+class TimeResidualBlock(nn.Module):
+    """Two 3x3 convs with a residual connection; the time embedding is added between them.
+
+        x -> GroupNorm -> SiLU -> conv -> (+ time embedding) -> GroupNorm -> SiLU -> dropout -> conv -> (+ x)
+
+    GroupNorm instead of BatchNorm: it normalizes every image on its own, so the statistics do not depend
+    on how noisy the other images of the batch are.
+    """
+
+    def __init__(self, in_channels, out_channels, time_dim, groups=8, dropout=0.0):
+        super().__init__()
+        self.norm1 = nn.GroupNorm(groups, in_channels)
+        self.conv1 = nn.Conv2d(in_channels, out_channels, 3, padding=1)
+        # One value per channel, added to every pixel: tells the convs how noisy the input is
+        self.time_projection = nn.Linear(time_dim, out_channels)
+        self.norm2 = nn.GroupNorm(groups, out_channels)
+        self.dropout = nn.Dropout(dropout)
+        self.conv2 = nn.Conv2d(out_channels, out_channels, 3, padding=1)
+        # The residual path needs a 1x1 conv when the number of channels changes
+        self.skip = nn.Conv2d(in_channels, out_channels, 1) if in_channels != out_channels else nn.Identity()
+
+    def forward(self, x, time_embedding):
+        h = self.conv1(nn.functional.silu(self.norm1(x)))
+        h = h + self.time_projection(time_embedding)[:, :, None, None]
+        h = self.conv2(self.dropout(nn.functional.silu(self.norm2(h))))
+        return h + self.skip(x)
+
+
+class SelfAttention(nn.Module):
+    """Self-attention over the positions of a feature map: every position can read from every other position.
+
+    A conv layer only sees its 3x3 neighborhood, so the two halves of a large shape hardly influence each other
+    (e.g. the left half turns blue, the right half green). Here, the H*W positions are treated as tokens,
+    as the words in a transformer: each one computes a query, a key and a value, and gets the average of all
+    values, weighted by how well its query matches their keys. No mask, no positional embedding.
+
+    Only used at low resolution: the score table has (H*W)^2 entries, 64 x 64 at 8x8.
+    """
+
+    def __init__(self, channels, n_heads=4, groups=8):
+        super().__init__()
+        self.norm = nn.GroupNorm(groups, channels)
+        # Contains the query, key, value and output projections (4 linear layers of channels x channels)
+        self.attention = nn.MultiheadAttention(channels, n_heads, batch_first=True)
+        # Output projection starts at zero: at first the block passes its input unchanged (x + 0)
+        nn.init.zeros_(self.attention.out_proj.weight)
+        nn.init.zeros_(self.attention.out_proj.bias)
+
+    def forward(self, x) -> torch.Tensor:
+        """x: (B, C, H, W) -> same shape."""
+        B, C, H, W = x.shape
+        tokens = self.norm(x).flatten(2).transpose(1, 2)  # (B, H*W, C): one token per position
+        out, _ = self.attention(tokens, tokens, tokens, need_weights=False)  # q, k, v all from the same tokens
+        return x + out.transpose(1, 2).reshape(B, C, H, W)  # residual
+
+
+class UNet(nn.Module):
+    """Predicts the noise eps of a noisy image x_t at step t (the image version of NoisePredictor in the 2D toy).
+
+    For 32x32 images and channel_multipliers (1, 2, 2), base_channels 32:
+
+        x_t (C, 32, 32) -> conv -> 32 ch, 32x32 --[blocks]--------------------------skip------> concat --[blocks]--> conv -> eps
+                                   down: 64 ch, 16x16 --[blocks]---------skip----> concat --[blocks]--> up
+                                         down: 64 ch, 8x8 --[blocks]--skip-> concat --[blocks]--> up
+                                                       middle: 2 blocks at 8x8 (attention in between)
+
+    The way down sees larger and larger areas of the image (where is the shape?), the way up builds the
+    full-resolution output, and the skip connections bring back the details of the way down.
+    The time step t enters every block, as sinusoidal embedding followed by an MLP.
+
+    The image size must be divisible by 2^(len(channel_multipliers) - 1), e.g. 32 or 28 (MNIST) for 3 levels.
+    """
+
+    def __init__(self, img_channels=3, base_channels=32, channel_multipliers=(1, 2, 2), n_blocks=2, dropout=0.0,
+                 attention=False):
+        """
+        :param img_channels: channels of the image (3 for RGB, 1 for MNIST)
+        :param base_channels: channels at full resolution; must be divisible by 8 (GroupNorm)
+        :param channel_multipliers: channels of every resolution level, as multiples of base_channels
+        :param n_blocks: residual blocks per level, on the way down and on the way up
+        :param dropout: dropout inside the residual blocks
+        :param attention: (bool) self-attention between the two middle blocks (lowest resolution)
+        """
+        super().__init__()
+        # Local import: diffusion.py does not depend on this module, so there is no import cycle
+        from diffusion import sinusoidal_embedding
+        self.sinusoidal_embedding = sinusoidal_embedding
+        self.base_channels = base_channels
+        time_dim = 4 * base_channels
+        self.time_mlp = nn.Sequential(
+            nn.Linear(base_channels, time_dim), nn.SiLU(), nn.Linear(time_dim, time_dim),
+        )
+        channels = [base_channels * multiplier for multiplier in channel_multipliers]
+        block = lambda c_in, c_out: TimeResidualBlock(c_in, c_out, time_dim, dropout=dropout)
+
+        self.input = nn.Conv2d(img_channels, channels[0], 3, padding=1)
+        self.down_blocks, self.downsamples = nn.ModuleList(), nn.ModuleList()
+        current = channels[0]
+        for level, level_channels in enumerate(channels):
+            self.down_blocks.append(nn.ModuleList(
+                block(current if index == 0 else level_channels, level_channels) for index in range(n_blocks)
+            ))
+            current = level_channels
+            is_last = level == len(channels) - 1
+            # A stride-2 conv halves the resolution (28 -> 14 -> 7 or 32 -> 16 -> 8)
+            self.downsamples.append(nn.Identity() if is_last else nn.Conv2d(current, current, 3, stride=2, padding=1))
+
+        self.middle = nn.ModuleList([block(current, current), block(current, current)])
+        # A separate attribute (not inside self.middle): models without attention keep their parameter names
+        self.middle_attention = SelfAttention(current) if attention else nn.Identity()
+
+        self.up_blocks, self.upsamples = nn.ModuleList(), nn.ModuleList()
+        for level in reversed(range(len(channels))):
+            level_channels = channels[level]
+            # The first block of a level also gets the skip connection of the same level (concatenated)
+            self.up_blocks.append(nn.ModuleList(
+                block(current + level_channels if index == 0 else level_channels, level_channels)
+                for index in range(n_blocks)
+            ))
+            current = level_channels
+            self.upsamples.append(nn.Identity() if level == 0 else nn.Sequential(
+                nn.Upsample(scale_factor=2, mode='nearest'), nn.Conv2d(current, current, 3, padding=1),
+            ))
+
+        self.output = nn.Sequential(
+            nn.GroupNorm(8, current), nn.SiLU(), nn.Conv2d(current, img_channels, 3, padding=1),
+        )
+
+    def forward(self, x, t):
+        """Returns the predicted noise, same shape as x (B, C, H, W). t: steps (B,)."""
+        time_embedding = self.time_mlp(self.sinusoidal_embedding(t, self.base_channels))
+        h = self.input(x)
+        skips = []
+        for blocks, downsample in zip(self.down_blocks, self.downsamples):
+            for block in blocks:
+                h = block(h, time_embedding)
+            skips.append(h)
+            h = downsample(h)
+        h = self.middle[0](h, time_embedding)
+        h = self.middle_attention(h)
+        h = self.middle[1](h, time_embedding)
+        for blocks, upsample in zip(self.up_blocks, self.upsamples):
+            h = torch.cat([h, skips.pop()], dim=1)
+            for block in blocks:
+                h = block(h, time_embedding)
+            h = upsample(h)
+        return self.output(h)

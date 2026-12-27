@@ -14,20 +14,37 @@ this has a closed form which jumps from x_0 directly to any step t:
 Training: take a data point x_0, a random step t and noise eps, build x_t with the closed form,
 and train the model to predict eps from (x_t, t). The loss is a plain MSE.
 
-Sampling: start with pure noise x_T ~ N(0, I) and go backwards, t = T, ..., 1:
+Sampling: start with pure noise x_T ~ N(0, I) and go backwards. Both samplers use the same trained model.
+
+DDPM (--sampler ddpm), every step t = T, ..., 1:
     x_{t-1} = (x_t - beta_t / sqrt(1 - alpha_bar_t) * eps_model(x_t, t)) / sqrt(alpha_t) + sqrt(beta_t) * z
 with fresh noise z ~ N(0, I) in every step (z = 0 in the last step).
+
+DDIM (--sampler ddim): guess the clean point and the noise, and mix them again with the closed form,
+at a lower noise level s < t (s = t - 1, or larger jumps with --sampling-steps):
+    x0_guess = (x_t - sqrt(1 - alpha_bar_t) * eps) / sqrt(alpha_bar_t),      eps = eps_model(x_t, t)
+    x_s = sqrt(alpha_bar_s) * x0_guess + sqrt(1 - alpha_bar_s - sigma^2) * eps + sigma * z
+With --eta 0 (sigma = 0) no fresh noise is added: the same start always gives the same result.
+--eta 1 adds about as much fresh noise as DDPM.
 
 Figures (in the run directory, as SVG by default, see --figure-format):
 - process: top row the forward process (data -> noise), bottom row sampling (noise -> data)
 - trajectories: the paths of some individual points during sampling
+- samplers: the generated points of DDPM, DDPM without fresh noise, and DDIM with 200, 20 and 5 steps,
+  all from the same starting noise
 - x0_predictions: noisy points x_t and the model's guess of the clean point x_0 made from them.
   At high noise the guesses move towards the mean of the data: the same averaging as in train_text_to_image.py.
 - loss: training loss
+
+A trained model can be loaded with --checkpoint <run>/model.pt, to continue the training for --train-steps
+more steps, or with --train-steps 0 to only make the figures.
+
+All tensors live on --device (cpu, mps or cuda). Random numbers are drawn on the CPU and then moved there,
+so a seed gives the same noise on every device.
 """
 import argparse
-import math
 import os
+import time
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -36,8 +53,16 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from captioning import create_run
+from diffusion import (
+    NoiseSchedule, describe_sampler, sample, sinusoidal_embedding,
+)
 from my_utils import log_message
 
+
+# Settings a loaded model was built and trained for: they always come from the checkpoint
+FIXED_SETTINGS = ('n_steps', 'beta_start', 'beta_end', 'hidden_dim', 'n_layers')
+# Settings taken from the checkpoint too, unless they are given on the command line
+DEFAULT_SETTINGS = ('data', 'n_points', 'batch_size', 'lr', 'seed')
 
 # Axis range of all scatter plots (the data are normalized to standard deviation 1)
 PLOT_LIMIT = 3.5
@@ -73,48 +98,6 @@ def make_data(name, n_points, seed) -> torch.Tensor:
     return torch.tensor(points, dtype=torch.float32)
 
 
-class NoiseSchedule:
-    """The fixed forward process: beta_t rises linearly from beta_start to beta_end.
-
-    Steps are numbered t = 1 ... T as in the formulas; the arrays are indexed with t - 1.
-    """
-
-    def __init__(self, n_steps, beta_start, beta_end):
-        self.n_steps = n_steps
-        self.betas = torch.linspace(beta_start, beta_end, n_steps)
-        self.alphas = 1 - self.betas
-        self.alpha_bars = torch.cumprod(self.alphas, dim=0)
-
-    def add_noise(self, x0, t, noise) -> torch.Tensor:
-        """Closed form of the forward process: x_t = sqrt(alpha_bar_t) * x_0 + sqrt(1 - alpha_bar_t) * eps.
-
-        :param x0: (torch.Tensor) clean points (B, 2)
-        :param t: (torch.Tensor) step of every point (B,), values 1 ... T
-        :param noise: (torch.Tensor) eps (B, 2)
-        """
-        alpha_bar = self.alpha_bars[t - 1].unsqueeze(1)
-        return alpha_bar.sqrt() * x0 + (1 - alpha_bar).sqrt() * noise
-
-    def predict_x0(self, xt, t, predicted_noise) -> torch.Tensor:
-        """The closed form solved for x_0: the model's guess of the clean point, given its noise prediction."""
-        alpha_bar = self.alpha_bars[t - 1].unsqueeze(1)
-        return (xt - (1 - alpha_bar).sqrt() * predicted_noise) / alpha_bar.sqrt()
-
-
-def sinusoidal_embedding(t, dim) -> torch.Tensor:
-    """Encodes the step t as sines and cosines of different frequencies, as the positions in a transformer.
-
-    A plain number t would also work, but an MLP finds it hard to react to small changes of a single input.
-
-    :param t: (torch.Tensor) steps (B,)
-    :return: (torch.Tensor) embedding (B, dim)
-    """
-    half = dim // 2
-    frequencies = torch.exp(-math.log(10000) * torch.arange(half, device=t.device) / half)
-    angles = t.float().unsqueeze(1) * frequencies.unsqueeze(0)
-    return torch.cat([angles.sin(), angles.cos()], dim=1)
-
-
 class NoisePredictor(nn.Module):
     """MLP which predicts the noise eps from a noisy point x_t and its step t.
 
@@ -140,17 +123,22 @@ class NoisePredictor(nn.Module):
         return self.output(h)
 
 
-def train(model, schedule, data, args, log_file) -> list:
-    """Trains the noise predictor. Returns the loss of every training step."""
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
-    generator = torch.Generator().manual_seed(args.seed)
+def train(model, optimizer, schedule, data, args, log_file, steps_done=0) -> list:
+    """Trains the noise predictor for args.train_steps steps. Returns the loss of every training step.
+
+    :param steps_done: (int) number of training steps the model already had (0 for a new model)
+    """
+    # A continued training must not repeat the random points, steps t and noise of the first training
+    generator = torch.Generator().manual_seed(args.seed + steps_done)
+    device = data.device
     losses = []
     model.train()
-    for step in range(1, args.train_steps + 1):
-        x0 = data[torch.randint(len(data), (args.batch_size,), generator=generator)]
+    for step in range(steps_done + 1, steps_done + args.train_steps + 1):
+        # Random numbers on the CPU (reproducible on every device), then moved to the device
+        x0 = data[torch.randint(len(data), (args.batch_size,), generator=generator).to(device)]
         # Every point gets its own random step t and its own noise
-        t = torch.randint(1, schedule.n_steps + 1, (args.batch_size,), generator=generator)
-        noise = torch.randn(x0.shape, generator=generator)
+        t = torch.randint(1, schedule.n_steps + 1, (args.batch_size,), generator=generator).to(device)
+        noise = torch.randn(x0.shape, generator=generator).to(device)
         xt = schedule.add_noise(x0, t, noise)
         loss = F.mse_loss(model(xt, t), noise)
 
@@ -161,29 +149,6 @@ def train(model, schedule, data, args, log_file) -> list:
         if step % args.log_every == 0:
             log_message(log_file, f'Step {step:6d} | Loss: {np.mean(losses[-args.log_every:]):.4f}')
     return losses
-
-
-@torch.no_grad()
-def sample(model, schedule, n_samples, seed, keep_steps=()) -> tuple:
-    """Generates points by running the reverse process from pure noise.
-
-    :param keep_steps: (iterable) steps t whose x_t are returned, e.g. (T, T // 2, 0)
-    :return: (tuple) final points x_0 (n_samples, 2), and dict t -> x_t for every t in keep_steps
-    """
-    model.eval()
-    generator = torch.Generator().manual_seed(seed)
-    x = torch.randn((n_samples, 2), generator=generator)
-    kept = {schedule.n_steps: x.clone()} if schedule.n_steps in keep_steps else {}
-    for t in range(schedule.n_steps, 0, -1):
-        beta, alpha, alpha_bar = schedule.betas[t - 1], schedule.alphas[t - 1], schedule.alpha_bars[t - 1]
-        predicted_noise = model(x, torch.full((n_samples,), t))
-        x = (x - beta / (1 - alpha_bar).sqrt() * predicted_noise) / alpha.sqrt()
-        if t > 1:
-            x = x + beta.sqrt() * torch.randn(x.shape, generator=generator)
-        # x is now x_{t-1}
-        if t - 1 in keep_steps:
-            kept[t - 1] = x.clone()
-    return x, kept
 
 
 def save_figure(figure, figure_name, rect=(0, 0, 1, 1)):
@@ -198,6 +163,7 @@ def save_figure(figure, figure_name, rect=(0, 0, 1, 1)):
 
 
 def scatter(axis, points, title, color='tab:blue', size=2, alpha=0.5, label=None):
+    points = points.cpu()
     axis.scatter(points[:, 0], points[:, 1], s=size, color=color, alpha=alpha, linewidths=0, rasterized=True,
                  label=label)
     axis.set_xlim(-PLOT_LIMIT, PLOT_LIMIT)
@@ -208,40 +174,75 @@ def scatter(axis, points, title, color='tab:blue', size=2, alpha=0.5, label=None
     axis.set_title(title, fontsize=9)
 
 
-def plot_process(schedule, data, kept, steps, figure_name, seed):
-    """Top row: forward process data -> noise. Bottom row: sampling noise -> data, at the same steps."""
+def plot_process(schedule, data, kept, steps, sampler_name, figure_name, seed):
+    """Top row: forward process data -> noise. Bottom row: sampling noise -> data, at the same steps.
+
+    :param kept: (dict) t -> x_t from sample(). If a step was skipped (DDIM with few steps), the closest
+        visited step is shown.
+    """
     generator = torch.Generator().manual_seed(seed)
     figure, axes = plt.subplots(2, len(steps), figsize=(2.6 * len(steps), 5.6))
     for axis, t in zip(axes[0], steps):
         if t == 0:
             points = data
         else:
-            noise = torch.randn(data.shape, generator=generator)
-            points = schedule.add_noise(data, torch.full((len(data),), t), noise)
+            noise = torch.randn(data.shape, generator=generator).to(data.device)
+            points = schedule.add_noise(data, torch.full((len(data),), t, device=data.device), noise)
         scatter(axis, points, f't = {t}\n(alpha_bar = {1.0 if t == 0 else schedule.alpha_bars[t - 1]:.3f})', color='tab:orange')
     for axis, t in zip(axes[1], reversed(steps)):
-        scatter(axis, kept[t], f't = {t}', color='tab:green')
+        visited = min(kept, key=lambda visited_t: abs(visited_t - t))
+        scatter(axis, kept[visited], f't = {visited}', color='tab:green')
     axes[0, 0].set_ylabel('forward: adding noise')
     axes[1, 0].set_ylabel('sampling: removing noise')
-    figure.suptitle('Forward process (top, data -> noise) and sampling (bottom, noise -> data)')
+    figure.suptitle(f'Forward process (top, data -> noise) and sampling (bottom, noise -> data, {sampler_name})')
     save_figure(figure, figure_name)
 
 
 @torch.no_grad()
-def plot_trajectories(model, schedule, data, n_paths, figure_name, seed):
-    """Paths of single points during sampling, from noise (circle) to the generated point (star)."""
-    steps = tuple(range(schedule.n_steps + 1))
-    _, kept = sample(model, schedule, n_paths, seed, keep_steps=steps)
-    # (T + 1, n_paths, 2), ordered from x_T to x_0
-    paths = torch.stack([kept[t] for t in reversed(steps)])
+def plot_trajectories(model, schedule, data, n_paths, sampler_args, figure_name, seed):
+    """Paths of single points during sampling, from noise (circle) to the generated point (star).
+
+    :param sampler_args: (dict) sampler, sampling_steps, eta, as for sample()
+    """
     figure, axis = plt.subplots(figsize=(6, 6))
+    draw_trajectories(axis, model, schedule, data, n_paths, sampler_args, seed)
+    scatter(axis, data[:0], f'{n_paths} sampling trajectories ({describe_sampler(**sampler_args)}):\n'
+                            'start (circle) -> end (star), data (black)')
+    save_figure(figure, figure_name)
+
+
+def draw_trajectories(axis, model, schedule, data, n_paths, sampler_args, seed, data_alpha=0.3):
+    _, kept = sample(model, schedule, n_paths, seed, **sampler_args)
+    # (number of visited steps, n_paths, 2), ordered from x_T to x_0
+    paths = torch.stack([kept[t] for t in sorted(kept, reverse=True)])
     for index in range(n_paths):
-        line, = axis.plot(paths[:, index, 0], paths[:, index, 1], linewidth=0.7, alpha=0.6)
+        line, = axis.plot(paths[:, index, 0], paths[:, index, 1], '.-', linewidth=0.7, alpha=0.6)
         axis.plot(*paths[0, index], 'o', color=line.get_color(), markersize=7, markeredgecolor='black', zorder=4)
         axis.plot(*paths[-1, index], '*', color=line.get_color(), markersize=14, markeredgecolor='black', zorder=4)
     # The data on top of the paths, so that the end points can be seen to lie on it
-    axis.scatter(data[:, 0], data[:, 1], s=1, color='black', alpha=0.3, linewidths=0, zorder=3, rasterized=True)
-    scatter(axis, data[:0], f'{n_paths} sampling trajectories: start (circle) -> end (star), data (black)')
+    data = data.cpu()
+    axis.scatter(data[:, 0], data[:, 1], s=1, color='black', alpha=data_alpha, linewidths=0, zorder=3,
+                 rasterized=True)
+
+
+@torch.no_grad()
+def plot_sampler_comparison(model, schedule, data, n_samples, n_paths, figure_name, seed):
+    """One column per sampler, all from the same starting noise: generated points (top), some paths (bottom)."""
+    T = schedule.n_steps
+    configurations = [
+        dict(sampler='ddpm'),
+        dict(sampler='ddpm', fresh_noise=False),
+    ] + [dict(sampler='ddim', sampling_steps=steps, eta=0.0) for steps in sorted({T, max(T // 10, 1), min(5, T)},
+                                                                                  reverse=True)]
+    figure, axes = plt.subplots(2, len(configurations), figsize=(2.8 * len(configurations), 6), squeeze=False)
+    for column, configuration in enumerate(configurations):
+        name = describe_sampler(**{'sampling_steps': T, 'eta': 0.0, **configuration})
+        points, _ = sample(model, schedule, n_samples, seed, **configuration)
+        scatter(axes[0, column], data, '', color='grey', size=1)
+        scatter(axes[0, column], points, name, color='tab:green')
+        draw_trajectories(axes[1, column], model, schedule, data, n_paths, configuration, seed, data_alpha=0.1)
+        scatter(axes[1, column], data[:0], f'{n_paths} paths')
+    figure.suptitle('Generated points (top, green) and paths (bottom) of different samplers, same starting noise')
     save_figure(figure, figure_name)
 
 
@@ -257,11 +258,13 @@ def plot_x0_predictions(model, schedule, data, steps, figure_name, seed, n_lines
     model.eval()
     generator = torch.Generator().manual_seed(seed)
     points = data[:1000]
+    device = data.device
     figure, axes = plt.subplots(1, len(steps), figsize=(2.6 * len(steps), 3.4))
     for axis, t in zip(axes, steps):
-        t_batch = torch.full((len(points),), t)
-        xt = schedule.add_noise(points, t_batch, torch.randn(points.shape, generator=generator))
+        t_batch = torch.full((len(points),), t, device=device)
+        xt = schedule.add_noise(points, t_batch, torch.randn(points.shape, generator=generator).to(device))
         predicted_x0 = schedule.predict_x0(xt, t_batch, model(xt, t_batch))
+        xt, predicted_x0 = xt.cpu(), predicted_x0.cpu()
         scatter(axis, data, '', color='grey', size=1, label='data')
         scatter(axis, xt, '', color='tab:orange', size=2, alpha=0.35, label='noisy point x_t (model input)')
         scatter(axis, predicted_x0, f't = {t}', color='tab:green', label='predicted clean point x_0')
@@ -282,50 +285,122 @@ def plot_x0_predictions(model, schedule, data, steps, figure_name, seed, n_lines
     save_figure(figure, figure_name, rect=(0, 0.08, 1, 1))
 
 
-def plot_loss(losses, log_every, figure_name):
+def plot_loss(losses, log_every, figure_name, first_step=1):
+    """:param first_step: (int) training step of losses[0]; > 1 if the earlier losses are not known"""
     figure, axis = plt.subplots(figsize=(6, 3.5))
-    axis.plot(losses, linewidth=0.5, alpha=0.3, label='per step')
-    window = np.convolve(losses, np.ones(log_every) / log_every, mode='valid')
-    axis.plot(np.arange(log_every - 1, len(losses)), window, label=f'mean of {log_every} steps')
+    steps = np.arange(first_step, first_step + len(losses))
+    axis.plot(steps, losses, linewidth=0.5, alpha=0.3, label='per step')
+    window = min(log_every, len(losses))
+    axis.plot(steps[window - 1:], np.convolve(losses, np.ones(window) / window, mode='valid'),
+              label=f'mean of {window} steps')
     axis.set_xlabel('training step')
     axis.set_ylabel('MSE of the noise prediction')
     axis.legend()
     save_figure(figure, figure_name)
 
 
-def main(args):
+def parse_args():
+    """Parses the command line. With --checkpoint, the settings of the loaded model replace the defaults.
+
+    :return: (tuple) arguments, checkpoint (dict, or None for a new model)
+    """
+    parser = create_parser()
+    args = parser.parse_args()
+    if args.train_steps < 0:
+        parser.error('--train-steps must not be negative')
+    if args.sampling_steps is not None and args.sampler == 'ddpm':
+        parser.error('--sampling-steps needs --sampler ddim: DDPM must visit every step')
+    if args.checkpoint is None:
+        if args.train_steps == 0:
+            parser.error('--train-steps 0 needs a trained model, see --checkpoint')
+        check_sampling_steps(parser, args)
+        return args, None
+
+    checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=True)
+    config = checkpoint['config']
+    parser.set_defaults(**{name: config[name] for name in FIXED_SETTINGS + DEFAULT_SETTINGS})
+    # Parse again: now only values given on the command line can differ from the checkpoint
+    args = parser.parse_args()
+    for name in FIXED_SETTINGS:
+        if getattr(args, name) != config[name]:
+            parser.error(f'--{name.replace("_", "-")} cannot be changed, the checkpoint uses {config[name]}')
+    check_sampling_steps(parser, args)
+    return args, checkpoint
+
+
+def check_sampling_steps(parser, args):
+    if args.sampling_steps is not None and not 1 <= args.sampling_steps <= args.n_steps:
+        parser.error(f'--sampling-steps must be between 1 and --n-steps ({args.n_steps})')
+
+
+def main(args, checkpoint=None):
+    start_time = time.time()
     torch.manual_seed(args.seed)
-    # The MLP is so small that the CPU is faster than a GPU
-    device = torch.device('mps')
+    device = torch.device(args.device)
     run_directory, log_file = create_run(args, device)
 
-    data = make_data(args.data, args.n_points, args.seed)
-    schedule = NoiseSchedule(args.n_steps, args.beta_start, args.beta_end)
+    data = make_data(args.data, args.n_points, args.seed).to(device)
+    schedule = NoiseSchedule(args.n_steps, args.beta_start, args.beta_end, device=device)
     # Should be close to 0: then x_T is pure noise, and sampling can start from N(0, I)
     log_message(log_file, f'alpha_bar_T = {schedule.alpha_bars[-1]:.2e}')
 
-    model = NoisePredictor(hidden_dim=args.hidden_dim, n_layers=args.n_layers)
+    model = NoisePredictor(hidden_dim=args.hidden_dim, n_layers=args.n_layers).to(device)
     log_message(log_file, f'Model parameters: {sum(p.numel() for p in model.parameters()):,}')
-    losses = train(model, schedule, data, args, log_file)
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+    steps_done, losses = 0, []
+    if checkpoint is not None:
+        model.load_state_dict(checkpoint['model'])
+        # Older checkpoints contain only the model and the config
+        steps_done = checkpoint.get('steps_done', checkpoint['config']['train_steps'])
+        losses = checkpoint.get('losses', [])
+        if 'optimizer' in checkpoint:
+            optimizer.load_state_dict(checkpoint['optimizer'])
+            # The optimizer state contains the old learning rate; --lr has priority
+            for group in optimizer.param_groups:
+                group['lr'] = args.lr
+        log_message(log_file, f'Loaded model after {steps_done} training steps: {args.checkpoint}')
+
+    if args.train_steps > 0:
+        losses = losses + train(model, optimizer, schedule, data, args, log_file, steps_done)
+        steps_done += args.train_steps
+        torch.save({
+            'model': model.state_dict(),
+            'optimizer': optimizer.state_dict(),
+            'steps_done': steps_done,
+            'losses': losses,
+            'config': vars(args),
+        }, os.path.join(run_directory, 'model.pt'))
 
     T = args.n_steps
     figure_path = lambda name: os.path.join(run_directory, f'{name}.{args.figure_format}')
-    steps = (0, T // 10, T // 4, T // 2, T)
-    _, kept = sample(model, schedule, args.n_samples, args.seed + 1, keep_steps=steps)
-    plot_process(schedule, data[:args.n_samples], kept, steps, figure_path('process'), args.seed)
-    plot_trajectories(model, schedule, data, args.n_paths, figure_path('trajectories'), args.seed + 2)
+    steps = (0, T // 20, T // 10, T // 4, T)
+    #steps = (0, 150, 175, 190, 200)
+    sampler_args = dict(sampler=args.sampler, sampling_steps=args.sampling_steps or T, eta=args.eta)
+    sampler_name = describe_sampler(**sampler_args)
+    log_message(log_file, f'Sampler: {sampler_name}')
+    _, kept = sample(model, schedule, args.n_samples, args.seed + 1, **sampler_args)
+    plot_process(schedule, data[:args.n_samples], kept, steps, sampler_name, figure_path('process'), args.seed)
+    plot_trajectories(model, schedule, data, args.n_paths, sampler_args, figure_path('trajectories'), args.seed + 2)
+    plot_sampler_comparison(
+        model, schedule, data, args.n_samples, min(args.n_paths, 3), figure_path('samplers'), args.seed + 1,
+    )
     # Not t = T: there x_0 = (x_T - ...) / sqrt(alpha_bar_T) divides by almost 0 and blows up small errors
     plot_x0_predictions(
         model, schedule, data, (1, T // 20, T // 10, T // 4, T // 2), figure_path('x0_predictions'),
         args.seed + 3,
     )
-    plot_loss(losses, args.log_every, figure_path('loss'))
-    torch.save({'model': model.state_dict(), 'config': vars(args)}, os.path.join(run_directory, 'model.pt'))
+    if losses:
+        plot_loss(losses, args.log_every, figure_path('loss'), first_step=steps_done - len(losses) + 1)
+    log_message(log_file, f'Runtime: {time.time() - start_time} sec')
     log_file.close()
 
 
-if __name__ == '__main__':
+def create_parser():
     parser = argparse.ArgumentParser(description='The smallest possible diffusion model (DDPM), on 2D points')
+    parser.add_argument(
+        '--checkpoint', default=None,
+        help='model.pt of an earlier run: continue its training, or only make the figures with --train-steps 0',
+    )
     parser.add_argument('--data', choices=('spiral', 'gaussians', 'moons'), default='spiral')
     parser.add_argument('--n-points', type=int, default=10000, help='size of the training data set')
     parser.add_argument('--n-steps', type=int, default=200, help='number of diffusion steps T')
@@ -335,13 +410,34 @@ if __name__ == '__main__':
     parser.add_argument('--beta-end', type=float, default=0.1)
     parser.add_argument('--hidden-dim', type=int, default=128)
     parser.add_argument('--n-layers', type=int, default=3)
-    parser.add_argument('--train-steps', type=int, default=10000)
+    parser.add_argument(
+        '--train-steps', type=int, default=10000,
+        help='number of training steps; with --checkpoint, the number of additional steps (0: no training)',
+    )
     parser.add_argument('--batch-size', type=int, default=512)
     parser.add_argument('--lr', type=float, default=1e-3)
     parser.add_argument('--log-every', type=int, default=500)
+    parser.add_argument(
+        '--sampler', choices=('ddpm', 'ddim'), default='ddpm', help='sampler for the process and trajectories figures',
+    )
+    parser.add_argument(
+        '--sampling-steps', type=int, default=None,
+        help='DDIM only: number of sampling steps (model calls), at most --n-steps; default: --n-steps',
+    )
+    parser.add_argument(
+        '--eta', type=float, default=0.0, help='DDIM only: fresh noise, 0 (none, deterministic) ... 1 (like DDPM)',
+    )
     parser.add_argument('--n-samples', type=int, default=2000, help='generated points in process.png')
     parser.add_argument('--n-paths', type=int, default=6, help='trajectories in trajectories.png')
     parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument(
+        '--device', choices=('cpu', 'mps', 'cuda'), default='cpu',
+        help='the MLP is so small that the CPU can be faster than a GPU',
+    )
     parser.add_argument('--figure-format', choices=('svg', 'pdf', 'png'), default='svg')
     parser.add_argument('--save-path', type=str, default='out_diffusion_2d')
-    main(parser.parse_args())
+    return parser
+
+
+if __name__ == '__main__':
+    main(*parse_args())
